@@ -248,8 +248,14 @@ type Segment struct {
 
 	dense         atomic.Pointer[denseIndex]  // unsealed segments: one offset per record
 	sparse        atomic.Pointer[sparseIndex] // sealed segments: from the footer
+	count         atomic.Uint64               // logical record count, including a lazily indexed prefix
 	firstLogIndex uint64
 	firstLSN      atomic.Uint64 // lock-free copy of firstLogIndex for lookups
+	lazyPrefix    uint64        // recovered prefix count not yet in dense
+	pending       []int64       // offsets appended while a recovered prefix is lazy
+	tailEntries   []tailRecordSummary
+	tailLast      tailRecordSummary
+	tailHasLast   bool
 
 	customMarker    uint32
 	markerValidator MarkerValidator
@@ -337,6 +343,8 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 	}()
 
 	offset := int64(segmentHeaderSize)
+	var recoveredEntries []segmentIndexEntry
+	tailRecovered := false
 	if isNew {
 		// for a new Segment file we initialize it with default metadata.
 		writeInitialMetadata(mmapData, s.customMarker)
@@ -367,11 +375,16 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 			offset = meta.WriteOffset
 			s.isSealed.Store(true)
 		} else {
-			// while we trust the write offset we are scanning the Segment
-			// to find the true end of valid data for safe appends,
-			// while in most cases this would not happen but if crashed
-			// we don't know if the written header metadata offset is valid enough.
-			offset = s.scanForLastOffset()
+			// Try the verifiable tail first. Only if it is missing, torn, or
+			// inconsistent with the records it names do we walk the segment.
+			if tailEnd, tailCount, err := s.loadTailDescriptorLocked(meta); err == nil {
+				offset = tailEnd
+				s.count.Store(tailCount)
+				s.lazyPrefix = tailCount
+				tailRecovered = true
+			} else {
+				offset, recoveredEntries = s.scanForRecovery()
+			}
 		}
 	}
 	s.writeOffset.Store(offset)
@@ -381,11 +394,15 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 		s.firstLSN.Store(s.firstLogIndex)
 	}
 
-	if err := s.setupIndex(isNew); err != nil {
+	if err := s.setupIndex(isNew, recoveredEntries, tailRecovered); err != nil {
 		return nil, err
 	}
 
 	if !isNew && !s.isSealed.Load() {
+		if tailRecovered {
+			opened = true
+			return s, nil
+		}
 		// Record the recovered end and count, and clear everything after the
 		// valid prefix. A crash can leave a later record intact behind a torn
 		// one; without clearing, a same-size append would reconnect it. Make
@@ -394,6 +411,7 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 		binary.LittleEndian.PutUint64(mmapData[32:40], s.indexedCount())
 		binary.LittleEndian.PutUint32(mmapData[56:60], crc32.Checksum(mmapData[0:56], crcTable))
 		s.zeroDiscardedTail(offset, s.mmapSize)
+		s.writeTailDescriptorLocked()
 		if err := s.Sync(); err != nil {
 			return nil, fmt.Errorf("sync recovered segment %d: %w", id, err)
 		}
@@ -404,9 +422,11 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 }
 
 // setupIndex installs the in-memory index when a segment is opened: a
-// sealed segment's sparse index comes from its footer, an unsealed segment is
-// scanned. A sealed segment whose footer is invalid is corrupt.
-func (seg *Segment) setupIndex(isNew bool) error {
+// sealed segment's sparse index comes from its footer. An unsealed segment
+// recovered through its tail keeps the prefix unevaluated until a lookup,
+// truncation or seal needs the offsets. A sealed segment whose footer is
+// invalid is corrupt.
+func (seg *Segment) setupIndex(isNew bool, recoveredEntries []segmentIndexEntry, tailRecovered bool) error {
 	if isNew {
 		seg.dense.Store(newDenseIndex())
 		return nil
@@ -417,14 +437,13 @@ func (seg *Segment) setupIndex(isNew bool) error {
 			return err
 		}
 		seg.sparse.Store(sparse)
+		seg.count.Store(sparse.count)
 		return nil
 	}
-	var entries []segmentIndexEntry
-	seg.iterateValidEntries(func(offset int64, length uint32) bool {
-		entries = append(entries, segmentIndexEntry{Offset: uint64(offset), Length: length})
-		return true
-	})
-	seg.installDense(entries)
+	if tailRecovered {
+		return nil
+	}
+	seg.installDense(recoveredEntries)
 	return nil
 }
 
@@ -432,15 +451,24 @@ func (seg *Segment) setupIndex(isNew bool) error {
 func (seg *Segment) appendIndexEntry(offset int64) {
 	d := seg.dense.Load()
 	if d == nil {
+		if seg.lazyPrefix > 0 {
+			seg.pending = append(seg.pending, offset)
+			seg.count.Add(1)
+			return
+		}
 		d = newDenseIndex()
 		seg.dense.Store(d)
 	}
 	d.append(offset)
+	seg.count.Add(1)
 }
 
 // IndexEntries returns the offset and length of every indexed record. Sealed
 // segments hold only a sparse index, so their entries are read from the file.
 func (seg *Segment) IndexEntries() []SegmentIndexEntry {
+	if err := seg.ensureDenseIndex(); err != nil {
+		return nil
+	}
 	seg.writeMu.RLock()
 	defer seg.writeMu.RUnlock()
 	if seg.closed.Load() {
@@ -491,6 +519,9 @@ func (seg *Segment) SealSegment() error {
 	// Footer first, made durable before the header marks the segment sealed:
 	// write-back order is not guaranteed, so one sync for both could persist a
 	// sealed header without its footer.
+	if err := seg.ensureDenseIndexLocked(); err != nil {
+		return err
+	}
 	end := seg.writeOffset.Load()
 	count := seg.indexedCount()
 	d := seg.dense.Load()
@@ -607,12 +638,31 @@ func (seg *Segment) scanForLastOffset() int64 {
 	return seg.iterateValidEntries(nil)
 }
 
+func (seg *Segment) scanForRecovery() (int64, []segmentIndexEntry) {
+	entries := make([]segmentIndexEntry, 0)
+	end := seg.iterateValidEntries(func(offset int64, length uint32) bool {
+		entries = append(entries, segmentIndexEntry{Offset: uint64(offset), Length: length})
+		seg.rememberTailRecordAtLocked(offset, length)
+		return true
+	})
+	return end, entries
+}
+
+var segmentRecoveryScanHook func(*Segment)
+
 func (seg *Segment) iterateValidEntries(visitor func(offset int64, length uint32) bool) int64 {
+	return seg.iterateValidEntriesTo(seg.mmapSize, visitor)
+}
+
+func (seg *Segment) iterateValidEntriesTo(limit int64, visitor func(offset int64, length uint32) bool) int64 {
+	if segmentRecoveryScanHook != nil {
+		segmentRecoveryScanHook(seg)
+	}
 	var offset int64 = segmentHeaderSize
 
-	for offset+recordHeaderSize <= seg.mmapSize {
+	for offset+recordHeaderSize <= limit {
 		offset = alignUp(offset)
-		if offset+recordHeaderSize > seg.mmapSize {
+		if offset+recordHeaderSize > limit {
 			break
 		}
 
@@ -620,7 +670,7 @@ func (seg *Segment) iterateValidEntries(visitor func(offset int64, length uint32
 		length := binary.LittleEndian.Uint32(header[4:8])
 		entrySize := alignUp(int64(recordHeaderSize) + int64(length) + recordTrailerMarkerSize)
 
-		if offset+entrySize > seg.mmapSize {
+		if offset+entrySize > limit {
 			break
 		}
 
@@ -724,6 +774,8 @@ func (seg *Segment) Write(data []byte, logIndex uint64) (RecordPosition, error) 
 	binary.LittleEndian.PutUint32(seg.mmapData[56:60], crc)
 
 	seg.appendIndexEntry(offset)
+	seg.rememberTailRecordAtLocked(offset, uint32(len(data)))
+	seg.writeTailDescriptorLocked()
 
 	// MSync if option is set
 	if seg.syncOption == MsyncOnWrite {
@@ -856,7 +908,9 @@ func (seg *Segment) WriteBatch(records [][]byte, logIndexes []uint64) ([]RecordP
 
 	for i := 0; i < recordsToWrite; i++ {
 		seg.appendIndexEntry(positions[i].Offset)
+		seg.rememberTailRecordAtLocked(positions[i].Offset, uint32(len(records[i])))
 	}
+	seg.writeTailDescriptorLocked()
 
 	// MSync if option is set
 	if seg.syncOption == MsyncOnWrite {
@@ -1308,6 +1362,8 @@ func (seg *Segment) applyTruncate(entries []segmentIndexEntry) error {
 	seg.applyTruncateHeader(end, int64(len(entries)))
 	seg.writeOffset.Store(end)
 	seg.installDense(entries)
+	seg.resetTailSummariesFromEntriesLocked(entries, uint64(len(entries)))
+	seg.writeTailDescriptorLocked()
 	if err := seg.Sync(); err != nil {
 		return fmt.Errorf("failed to sync truncated segment: %w", err)
 	}

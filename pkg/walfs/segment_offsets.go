@@ -2,6 +2,7 @@ package walfs
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sort"
 	"sync/atomic"
 )
@@ -91,23 +92,51 @@ func (seg *Segment) offsetForOrdinal(ordinal uint64) (int64, bool) {
 		return d.get(ordinal)
 	}
 	s := seg.sparse.Load()
-	if s == nil || ordinal >= s.count {
-		return 0, false
-	}
-	start, offset := s.nearest(ordinal)
-	seg.writeMu.RLock()
-	defer seg.writeMu.RUnlock()
-	if seg.closed.Load() {
-		return 0, false
-	}
-	end := seg.writeOffset.Load()
-	for k := start; k < ordinal; k++ {
-		if offset+recordHeaderSize > end {
+	if s != nil {
+		if ordinal >= s.count {
 			return 0, false
 		}
-		offset += recordOverhead(int64(binary.LittleEndian.Uint32(seg.mmapData[offset+4 : offset+8])))
+		start, offset := s.nearest(ordinal)
+		seg.writeMu.RLock()
+		defer seg.writeMu.RUnlock()
+		if seg.closed.Load() {
+			return 0, false
+		}
+		end := seg.writeOffset.Load()
+		for k := start; k < ordinal; k++ {
+			if offset+recordHeaderSize > end {
+				return 0, false
+			}
+			offset += recordOverhead(int64(binary.LittleEndian.Uint32(seg.mmapData[offset+4 : offset+8])))
+		}
+		return offset, offset+recordHeaderSize <= end
 	}
-	return offset, offset+recordHeaderSize <= end
+
+	if ordinal >= seg.indexedCount() {
+		return 0, false
+	}
+
+	// A tail-recovered segment leaves its prefix in the file until a lookup
+	// actually needs an offset. Appends made before that stay pending.
+	if ordinal >= seg.lazyPrefix {
+		seg.writeMu.RLock()
+		defer seg.writeMu.RUnlock()
+		if d := seg.dense.Load(); d != nil {
+			return d.get(ordinal)
+		}
+		index := ordinal - seg.lazyPrefix
+		if index < uint64(len(seg.pending)) {
+			return seg.pending[index], true
+		}
+		return 0, false
+	}
+	if err := seg.ensureDenseIndex(); err != nil {
+		return 0, false
+	}
+	if d := seg.dense.Load(); d != nil {
+		return d.get(ordinal)
+	}
+	return 0, false
 }
 
 // positionForIndex maps a log index within this segment to its position.
@@ -125,13 +154,44 @@ func (seg *Segment) positionForIndex(idx uint64) (RecordPosition, bool) {
 
 // indexedCount is the number of records the in-memory index covers.
 func (seg *Segment) indexedCount() uint64 {
-	if d := seg.dense.Load(); d != nil {
-		return d.n.Load()
+	return seg.count.Load()
+}
+
+// ensureDenseIndex builds the dense index after a tail-only recovery. It is
+// only needed for positional lookups, truncation and sealing; opening a
+// segment does not pay for a whole-segment scan.
+func (seg *Segment) ensureDenseIndex() error {
+	seg.writeMu.Lock()
+	defer seg.writeMu.Unlock()
+	return seg.ensureDenseIndexLocked()
+}
+
+// ensureDenseIndexLocked requires writeMu.
+func (seg *Segment) ensureDenseIndexLocked() error {
+	if seg.dense.Load() != nil {
+		return nil
 	}
-	if s := seg.sparse.Load(); s != nil {
-		return s.count
+	if seg.closed.Load() {
+		return ErrClosed
 	}
-	return 0
+	if seg.isSealed.Load() {
+		if seg.sparse.Load() == nil {
+			return fmt.Errorf("sealed segment %d has no sparse index", seg.id)
+		}
+		return nil
+	}
+	entries := make([]segmentIndexEntry, 0, seg.indexedCount())
+	end := seg.writeOffset.Load()
+	seg.iterateValidEntriesTo(end, func(offset int64, length uint32) bool {
+		entries = append(entries, segmentIndexEntry{Offset: uint64(offset), Length: length})
+		seg.rememberTailRecordAtLocked(offset, length)
+		return true
+	})
+	if uint64(len(entries)) != seg.indexedCount() {
+		return fmt.Errorf("segment %d index rebuild found %d records, header says %d", seg.id, len(entries), seg.indexedCount())
+	}
+	seg.installDense(entries)
+	return nil
 }
 
 // entriesLocked materializes offsets and lengths for every indexed record.
@@ -168,4 +228,7 @@ func (seg *Segment) installDense(entries []segmentIndexEntry) {
 	}
 	seg.dense.Store(d)
 	seg.sparse.Store(nil)
+	seg.count.Store(uint64(len(entries)))
+	seg.lazyPrefix = 0
+	seg.pending = nil
 }

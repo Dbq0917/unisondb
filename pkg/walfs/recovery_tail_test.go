@@ -1,6 +1,7 @@
 package walfs
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -137,4 +138,82 @@ func TestRecoveredCountSurvivesSeal(t *testing.T) {
 	got, err := readAllRecords(w)
 	require.NoError(t, err)
 	require.Equal(t, []string{"rec-1", "rec-2", "rec-3-new"}, got)
+}
+
+func countRecoveryScans(t *testing.T) *int {
+	t.Helper()
+	var scans int
+	segmentRecoveryScanHook = func(*Segment) { scans++ }
+	t.Cleanup(func() { segmentRecoveryScanHook = nil })
+	return &scans
+}
+
+func TestFullSegmentRecoveryUsesValidatedTailWithoutScan(t *testing.T) {
+	const size = 1 << 20
+	dir := t.TempDir()
+	seg, err := OpenSegmentFile(dir, ".wal", 1, WithSegmentSize(size))
+	require.NoError(t, err)
+
+	payload := bytes.Repeat([]byte("x"), 128)
+	var count uint64
+	for !seg.WillExceed(len(payload)) {
+		_, err := seg.Write(payload, count+1)
+		require.NoError(t, err)
+		count++
+	}
+	end := seg.WriteOffset()
+	require.Greater(t, end, int64(size/2), "test should fill most of the segment")
+	require.NoError(t, seg.Close())
+
+	scans := countRecoveryScans(t)
+	reopened, err := OpenSegmentFile(dir, ".wal", 1, WithSegmentSize(size))
+	require.NoError(t, err)
+	require.Zero(t, *scans, "a valid tail must not trigger a full scan")
+	require.Equal(t, end, reopened.WriteOffset())
+	require.Equal(t, int64(count), reopened.GetEntryCount())
+	require.Equal(t, count, reopened.indexedCount())
+
+	reader := reopened.NewReader()
+	defer reader.Close()
+	var read uint64
+	for {
+		_, _, err := reader.Next()
+		if errors.Is(err, io.EOF) || errors.Is(err, ErrNoNewData) {
+			break
+		}
+		require.NoError(t, err)
+		read++
+	}
+	require.Equal(t, count, read)
+	require.NoError(t, reopened.Close())
+}
+
+func TestCorruptTailDescriptorFallsBackAndRepairs(t *testing.T) {
+	const size = 64 << 10
+	dir := t.TempDir()
+	seg, err := OpenSegmentFile(dir, ".wal", 1, WithSegmentSize(size))
+	require.NoError(t, err)
+	for lsn := uint64(1); lsn <= 4; lsn++ {
+		_, err := seg.Write([]byte("record"), lsn)
+		require.NoError(t, err)
+	}
+	end := seg.WriteOffset()
+	require.NoError(t, seg.Close())
+
+	// Damage the descriptor head checksum.
+	flipByte(t, SegmentFileName(dir, ".wal", 1), recordLimitFor(size)+36)
+
+	scans := countRecoveryScans(t)
+	reopened, err := OpenSegmentFile(dir, ".wal", 1, WithSegmentSize(size))
+	require.NoError(t, err)
+	require.Equal(t, 1, *scans, "an invalid tail must trigger one full scan")
+	require.Equal(t, end, reopened.WriteOffset(), "fallback recovers the valid prefix")
+	require.NoError(t, reopened.Close())
+
+	*scans = 0
+	reopened, err = OpenSegmentFile(dir, ".wal", 1, WithSegmentSize(size))
+	require.NoError(t, err)
+	require.Zero(t, *scans, "fallback should repair the descriptor for the next start")
+	require.Equal(t, end, reopened.WriteOffset())
+	require.NoError(t, reopened.Close())
 }
