@@ -1,7 +1,6 @@
 package dbkernel
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -659,16 +658,19 @@ func (e *Engine) reconstructChunkedValue(record *logrecord.LogRecord) ([]byte, e
 	// remove the begins part from the
 	preparedRecords := records[1:]
 
-	estimatedSize := len(preparedRecords) * (1 << 20)
-	fullValue := bytes.NewBuffer(make([]byte, 0, estimatedSize))
+	chunks := make([][]byte, 0, len(preparedRecords))
+	totalSize := 0
 	for _, record := range preparedRecords {
 		r := logcodec.DeserializeFBRootLogRecord(record)
 		kv := logcodec.DeserializeKVEntry(r.Entries[0])
-		fullValue.Write(kv.Value)
+		chunks = append(chunks, kv.Value)
+		totalSize += len(kv.Value)
 	}
 
-	value := fullValue.Bytes()
-
+	value := make([]byte, 0, totalSize)
+	for _, chunk := range chunks {
+		value = append(value, chunk...)
+	}
 	return value, nil
 }
 
@@ -802,6 +804,10 @@ func (e *Engine) GetLOB(key []byte) ([]byte, error) {
 				break
 			}
 		}
+	}
+
+	if yv.Meta == metaDelete {
+		return nil, ErrKeyNotFound
 	}
 
 	if yv.UserMeta == internal.EntryTypeChunked {

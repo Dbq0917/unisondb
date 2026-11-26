@@ -261,6 +261,9 @@ func (table *MemTable) Flush(ctx context.Context) (int, error) {
 func (table *MemTable) processEntry(key []byte, entry y.ValueStruct, txn internal.TxnBatcher) error {
 	switch entry.Meta {
 	case internal.LogOperationDelete:
+		if entry.UserMeta == internal.EntryTypeChunked {
+			return txn.BatchDeleteLobChunks([][]byte{key})
+		}
 		if entry.UserMeta != internal.EntryTypeRow {
 			return txn.BatchDeleteKV([][]byte{key})
 		}

@@ -173,7 +173,12 @@ func (e *Engine) applyChunkedValuesTxn(record *logrecord.LogRecord, offset *wal.
 	}
 	kvEntry := logcodec.DeserializeKVEntry(logEntry.Entries[0])
 	chunkedKey := kvEntry.Key
-	memValue := getValueStruct(byte(logrecord.LogOperationTypeInsert), byte(logrecord.LogEntryTypeChunked), offset.Encode())
+	operation := record.OperationType()
+	var value []byte
+	if operation != logrecord.LogOperationTypeDelete {
+		value = offset.Encode()
+	}
+	memValue := getValueStruct(byte(operation), byte(logrecord.LogEntryTypeChunked), value)
 	if err := e.memTableWrite(chunkedKey, memValue); err != nil {
 		return err
 	}

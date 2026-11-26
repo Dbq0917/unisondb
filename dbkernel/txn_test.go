@@ -38,7 +38,7 @@ func TestTxnNew(t *testing.T) {
 	assert.NoError(t, err, "NewBatch operation should succeed")
 
 	_, err = engine.NewTxn(logrecord.LogOperationTypeDelete, logrecord.LogEntryTypeChunked)
-	assert.ErrorIs(t, err, dbkernel.ErrUnsupportedTxnType, "delete should not allow chunked  value type")
+	assert.NoError(t, err, "delete should allow chunked value type")
 
 	_, err = engine.NewTxn(logrecord.LogOperationTypeNoOperation, logrecord.LogEntryTypeChunked)
 	assert.ErrorIs(t, err, dbkernel.ErrUnsupportedTxnType, "Noop Txn should not succeed")

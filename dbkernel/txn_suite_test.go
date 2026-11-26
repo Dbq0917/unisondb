@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ankur-anand/unisondb/internal/keycodec"
 	"github.com/ankur-anand/unisondb/schemas/logrecord"
 	"github.com/stretchr/testify/require"
 )
@@ -128,5 +129,97 @@ func TestNewTransactionSuite(t *testing.T) {
 		require.NoError(t, err)
 
 		requireTxnLOBValue(t, engine, []byte("lob-key"), []byte("chunk1-chunk2"))
+
+		deleteTxn, err := engine.NewTransaction(logrecord.LogOperationTypeDelete, logrecord.LogEntryTypeChunked)
+		require.NoError(t, err)
+
+		err = deleteTxn.AppendKVTxn([]byte("lob-key"), nil)
+		require.NoError(t, err)
+
+		err = deleteTxn.Commit()
+		require.NoError(t, err)
+
+		_, err = engine.GetLOB([]byte("lob-key"))
+		require.ErrorIs(t, err, ErrKeyNotFound)
 	})
+}
+
+func TestChunkedDeleteFlushAndRecovery(t *testing.T) {
+	for _, backend := range []DBEngine{BoltDBEngine, LMDBEngine} {
+		t.Run(string(backend), func(t *testing.T) {
+			dir := t.TempDir()
+			namespace := "chunked_delete_recovery"
+
+			conf := NewDefaultEngineConfig()
+			conf.DBEngine = backend
+			conf.BtreeConfig.Namespace = namespace
+
+			engine, err := NewStorageEngine(dir, namespace, conf)
+			require.NoError(t, err)
+
+			key := []byte("lob-delete")
+			chunks := [][]byte{[]byte("first-"), []byte("second")}
+			want := []byte("first-second")
+
+			txn, err := engine.NewTransaction(logrecord.LogOperationTypeInsert, logrecord.LogEntryTypeChunked)
+			require.NoError(t, err)
+			for _, chunk := range chunks {
+				require.NoError(t, txn.AppendKVTxn(key, chunk))
+			}
+			require.NoError(t, txn.Commit())
+			requireTxnLOBValue(t, engine, key, want)
+
+			engine.rotateMemTableNoFlush()
+			engine.handleFlush(context.Background())
+			requireTxnLOBValue(t, engine, key, want)
+
+			deleteTxn, err := engine.NewTransaction(logrecord.LogOperationTypeDelete, logrecord.LogEntryTypeChunked)
+			require.NoError(t, err)
+			require.NoError(t, deleteTxn.AppendKVTxn(key, nil))
+			require.NoError(t, deleteTxn.Commit())
+
+			_, err = engine.GetLOB(key)
+			require.ErrorIs(t, err, ErrKeyNotFound)
+
+			engine.rotateMemTableNoFlush()
+			engine.handleFlush(context.Background())
+
+			_, err = engine.GetLOB(key)
+			require.ErrorIs(t, err, ErrKeyNotFound)
+			_, err = engine.dataStore.GetLOBChunks(keycodec.KeyBlobChunk(key, 0))
+			require.ErrorIs(t, err, ErrKeyNotFound)
+
+			require.NoError(t, engine.Close(context.Background()))
+			engine, err = NewStorageEngine(dir, namespace, conf)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, engine.Close(context.Background()))
+			})
+
+			_, err = engine.GetLOB(key)
+			require.ErrorIs(t, err, ErrKeyNotFound)
+
+			recoveryKey := []byte("lob-recovery-delete")
+			recoveryTxn, err := engine.NewTransaction(logrecord.LogOperationTypeInsert, logrecord.LogEntryTypeChunked)
+			require.NoError(t, err)
+			require.NoError(t, recoveryTxn.AppendKVTxn(recoveryKey, []byte("recovered-chunk")))
+			require.NoError(t, recoveryTxn.Commit())
+
+			engine.rotateMemTableNoFlush()
+			engine.handleFlush(context.Background())
+			requireTxnLOBValue(t, engine, recoveryKey, []byte("recovered-chunk"))
+
+			recoveryDeleteTxn, err := engine.NewTransaction(logrecord.LogOperationTypeDelete, logrecord.LogEntryTypeChunked)
+			require.NoError(t, err)
+			require.NoError(t, recoveryDeleteTxn.AppendKVTxn(recoveryKey, nil))
+			require.NoError(t, recoveryDeleteTxn.Commit())
+
+			require.NoError(t, engine.Close(context.Background()))
+			engine, err = NewStorageEngine(dir, namespace, conf)
+			require.NoError(t, err)
+
+			_, err = engine.GetLOB(recoveryKey)
+			require.ErrorIs(t, err, ErrKeyNotFound)
+		})
+	}
 }

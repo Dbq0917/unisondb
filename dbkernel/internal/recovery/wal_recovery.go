@@ -307,14 +307,21 @@ func (wr *walRecovery) handleRowColumnTxn(record *logrecord.LogRecord) error {
 // handleChunkedValuesTxn saves all the chunked value that is part of the current commit txn.
 // to the provided btree based store.
 func (wr *walRecovery) handleChunkedValuesTxn(record *logrecord.LogRecord) error {
-	checksum := record.Crc32Checksum()
 	dr := logcodec.DeserializeFBRootLogRecord(record)
 	kv := logcodec.DeserializeKVEntry(dr.Entries[0])
 	key := kv.Key
+
 	records, err := wr.walIO.GetTransactionRecords(record)
 	if err != nil {
 		return fmt.Errorf("failed to reconstruct batch value: %w", err)
 	}
+	wr.recoveredCount += len(records)
+
+	if record.OperationType() == logrecord.LogOperationTypeDelete {
+		return wr.store.BatchDeleteLobChunks([][]byte{key})
+	}
+
+	checksum := record.Crc32Checksum()
 
 	// remove the begins part from the
 	preparedRecords := records[1:]
@@ -325,8 +332,6 @@ func (wr *walRecovery) handleChunkedValuesTxn(record *logrecord.LogRecord) error
 		kv := logcodec.DeserializeKVEntry(r.Entries[0])
 		values[i] = kv.Value
 	}
-	count := len(records)
 	err = wr.store.SetLobChunks(key, values, checksum)
-	wr.recoveredCount += count
 	return err
 }

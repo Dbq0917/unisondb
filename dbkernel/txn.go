@@ -76,8 +76,6 @@ func (e *Engine) validateTxnStart(txnType logrecord.LogOperationType, valueType 
 		return ErrEngineReadOnly
 	case txnType == logrecord.LogOperationTypeNoOperation:
 		return ErrUnsupportedTxnType
-	case txnType == logrecord.LogOperationTypeDelete && valueType == logrecord.LogEntryTypeChunked:
-		return ErrUnsupportedTxnType
 	}
 	return nil
 }
@@ -139,7 +137,7 @@ func (t *Txn) AppendKVTxn(key []byte, value []byte) error {
 		return ErrUnsupportedTxnType
 	}
 
-	if t.txnOperation == logrecord.LogOperationTypeInsert && t.txnEntryType != logrecord.LogEntryTypeKV && t.rowKey == nil {
+	if t.txnEntryType == logrecord.LogEntryTypeChunked && t.rowKey == nil {
 		t.rowKey = keycodec.KeyBlobChunk(key, 0)
 	}
 
@@ -149,7 +147,7 @@ func (t *Txn) AppendKVTxn(key []byte, value []byte) error {
 		key = keycodec.KeyKV(key)
 	}
 
-	if t.txnOperation == logrecord.LogOperationTypeInsert && t.txnEntryType != logrecord.LogEntryTypeKV && !bytes.Equal(t.rowKey, key) {
+	if t.txnEntryType == logrecord.LogEntryTypeChunked && !bytes.Equal(t.rowKey, key) {
 		t.err = ErrKeyChangedForChunkedType
 		return t.err
 	}
@@ -326,7 +324,11 @@ func (t *Txn) Commit() error {
 }
 
 func (t *Txn) memWriteChunk(encoded []byte) error {
-	memValue := getValueStruct(byte(logrecord.LogOperationTypeInsert), byte(logrecord.LogEntryTypeChunked), encoded)
+	value := encoded
+	if t.txnOperation == logrecord.LogOperationTypeDelete {
+		value = nil
+	}
+	memValue := getValueStruct(byte(t.txnOperation), byte(logrecord.LogEntryTypeChunked), value)
 	err := t.engine.memTableWrite(t.rowKey, memValue)
 	if err != nil {
 		t.err = err
