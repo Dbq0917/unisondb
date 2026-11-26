@@ -10,9 +10,19 @@ import (
 )
 
 const (
-	dbFileName        = "unison.db"
-	walDirName        = "wal"
-	pidLockName       = "pid.lock"
+	dbFileName = "unison.db"
+	walDirName = "wal"
+	// writerLockName serializes writers: the single writer process takes an
+	// exclusive flock on it, so a second writer is rejected immediately.
+	writerLockName = "writer.lock"
+	// readerLockName coordinates readers against the writer's shutdown. Every
+	// read-only process takes a shared flock here; many can coexist and none
+	// conflicts with the writer's separate writer.lock. Before a writer exits
+	// it takes an exclusive flock on this file, which only succeeds once every
+	// reader has left, so the directory can never be cleaned out under a live
+	// read-only process.
+	readerLockName    = "reader.lock"
+	pidLockName       = writerLockName
 	BackupRootDirName = "backups"
 )
 
@@ -24,11 +34,15 @@ var (
 	ErrUseGetColumnAPI = kvdrivers.ErrUseGetColumnAPI
 
 	ErrInCloseProcess   = errors.New("in-Close process")
-	ErrDatabaseDirInUse = errors.New("pid.lock is held by another process")
-	ErrInternalError    = errors.New("internal error")
-	ErrMisMatchKeyType  = errors.New("mismatch key type with existing value")
-	ErrNoNewData        = wal.ErrNoNewData
-	ErrEngineReadOnly   = errors.New("engine is in read-only mode (relayer): write operations are not allowed")
+	ErrDatabaseDirInUse = errors.New("writer.lock is held by another process")
+	// ErrReaderBusyShutdown is returned to a read-only process that tries to
+	// attach while a writer is draining readers during shutdown, when the
+	// shared reader lock cannot be acquired.
+	ErrReaderBusyShutdown = errors.New("writer is shutting down and draining read-only processes")
+	ErrInternalError      = errors.New("internal error")
+	ErrMisMatchKeyType    = errors.New("mismatch key type with existing value")
+	ErrNoNewData          = wal.ErrNoNewData
+	ErrEngineReadOnly     = errors.New("engine is in read-only mode (relayer): write operations are not allowed")
 )
 
 var (
@@ -53,6 +67,13 @@ type EngineConfig struct {
 	WriteNotifyCoalescing WriteNotifyCoalescingConfig `toml:"write_notify_coalescing"`
 	ChangeNotifier        ChangeNotifier              `toml:"change_notifier"`
 	ReadOnly              bool                        `toml:"read_only"`
+	// SharedReadOnly opens the directory as a cross-process read-only replica
+	// while another process owns it as the writer. Unlike ReadOnly (which is an
+	// exclusive, local replica/relayer engine that still creates and recovers
+	// its own storage), SharedReadOnly never creates or mutates any file: it
+	// takes the shared reader lock, maps the WAL read-only, opens the B-tree
+	// read-only and replays post-checkpoint WAL records into memory.
+	SharedReadOnly bool `toml:"shared_read_only"`
 }
 
 // WriteNotifyCoalescingConfig controls the coalescing of notifications

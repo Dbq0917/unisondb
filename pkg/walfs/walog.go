@@ -30,6 +30,9 @@ var (
 	// ErrInvalidLogIndex rejects log indexes that cannot be located positionally
 	// (firstLogIndex + record ordinal), which recovery has always assumed.
 	ErrInvalidLogIndex = errors.New("non-contiguous or mixed WAL log index")
+	// ErrReadOnlyWAL rejects mutating calls on a read-only WAL opened to share
+	// a directory with a live writer.
+	ErrReadOnlyWAL = errors.New("WAL opened read-only cannot be written, synced or deleted")
 )
 
 // LSNNotYetAvailableError indicates the requested LSN is beyond the current max.
@@ -170,6 +173,18 @@ func WithCustomMarkerValidator(validator MarkerValidator) WALogOptions {
 	}
 }
 
+// WithReadOnly opens the WAL for point-in-time reads from a process that
+// shares the directory with a running writer. The WAL is never created or
+// mutated: missing directories and empty WALs return ErrSegmentNotFound rather
+// than allocating a first segment, all segments are mapped O_RDONLY, and every
+// reader pins its segment cross-process so retention cannot reclaim bytes that
+// are still being read.
+func WithReadOnly() WALogOptions {
+	return func(sm *WALog) {
+		sm.readOnly = true
+	}
+}
+
 // WALog manages the lifecycle of each individual segments, including creation, rotation,
 // recovery, and read/write operations.
 type WALog struct {
@@ -224,14 +239,16 @@ type WALog struct {
 	markerValidator MarkerValidator
 
 	recoveryErr atomic.Pointer[error]
+
+	// readOnly WALs are opened by a separate process to observe a consistent
+	// point in time. They never create, seal, sync or delete segments, and
+	// every segment reader takes a cross-process pin before touching bytes.
+	readOnly    bool
+	pinRegistry *PinRegistry
 }
 
 // NewWALog returns an initialized WALog that manages the segments in the provided dir with the given ext.
 func NewWALog(dir string, ext string, opts ...WALogOptions) (*WALog, error) {
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create WAL directory: %w", err)
-	}
-
 	manager := &WALog{
 		dir:                 dir,
 		ext:                 ext,
@@ -252,10 +269,25 @@ func NewWALog(dir string, ext string, opts ...WALogOptions) (*WALog, error) {
 		opt(manager)
 	}
 
+	manager.pinRegistry = NewPinRegistry(dir)
+
+	if !manager.readOnly {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, fmt.Errorf("failed to create WAL directory: %w", err)
+		}
+		if err := manager.pinRegistry.ensure(); err != nil {
+			return nil, err
+		}
+	} else if _, err := os.Stat(dir); err != nil {
+		return nil, fmt.Errorf("read-only WAL directory unavailable: %w", err)
+	}
+
 	// Finish any durable truncation before ordinary header/index recovery. The
 	// target header may have been torn while the operation was in progress.
-	if err := manager.recoverTruncation(); err != nil {
-		return nil, fmt.Errorf("truncation recovery failed: %w", err)
+	if !manager.readOnly {
+		if err := manager.recoverTruncation(); err != nil {
+			return nil, fmt.Errorf("truncation recovery failed: %w", err)
+		}
 	}
 	// recover existing segments
 	if err := manager.recoverSegments(); err != nil {
@@ -286,6 +318,9 @@ func (wl *WALog) openSegment(id uint32) (*Segment, error) {
 	if wl.markerValidator != nil {
 		opts = append(opts, WithSegmentCustomMarkerValidator(wl.markerValidator))
 	}
+	if wl.readOnly {
+		opts = append(opts, WithSegmentReadOnly())
+	}
 
 	seg, err := OpenSegmentFile(wl.dir, wl.ext, id, opts...)
 	if err != nil {
@@ -309,6 +344,11 @@ func (wl *WALog) recoverSegments() error {
 	}
 
 	if len(segmentIDs) == 0 {
+		if wl.readOnly {
+			// A read-only open never allocates a segment. The writer has not
+			// produced anything readable yet.
+			return fmt.Errorf("read-only WAL has no segments: %w", ErrSegmentNotFound)
+		}
 		seg, err := wl.openSegment(1)
 		if err != nil {
 			return fmt.Errorf("failed to create initial segment: %w", err)
@@ -326,7 +366,7 @@ func (wl *WALog) recoverSegments() error {
 		if err != nil {
 			return fmt.Errorf("failed to open segment %d: %w", id, err)
 		}
-		if i < len(segmentIDs)-1 && !IsSealed(seg.GetFlags()) {
+		if i < len(segmentIDs)-1 && !IsSealed(seg.GetFlags()) && !wl.readOnly {
 			err := seg.SealSegment()
 			if err != nil {
 				return err
@@ -338,13 +378,15 @@ func (wl *WALog) recoverSegments() error {
 
 	// A crash after sealing the last segment but before its successor was
 	// created leaves no writable segment; open the next one.
-	if last := wl.currentSegment; last.IsSealed() {
-		seg, err := wl.openSegment(last.ID() + 1)
-		if err != nil {
-			return fmt.Errorf("failed to open segment after sealed %d: %w", last.ID(), err)
+	if !wl.readOnly {
+		if last := wl.currentSegment; last.IsSealed() {
+			seg, err := wl.openSegment(last.ID() + 1)
+			if err != nil {
+				return fmt.Errorf("failed to open segment after sealed %d: %w", last.ID(), err)
+			}
+			wl.segments[seg.ID()] = seg
+			wl.currentSegment = seg
 		}
-		wl.segments[seg.ID()] = seg
-		wl.currentSegment = seg
 	}
 
 	wl.snapshotSegments()
@@ -424,6 +466,9 @@ func (wl *WALog) lookupIndex(idx uint64) (RecordPosition, bool) {
 
 // Sync flushes the current active segment's data to disk.
 func (wl *WALog) Sync() error {
+	if wl.readOnly {
+		return ErrReadOnlyWAL
+	}
 	wl.writeMu.Lock()
 	defer wl.writeMu.Unlock()
 	if err := wl.RecoveryError(); err != nil {
@@ -476,7 +521,7 @@ func (wl *WALog) Close() error {
 		}
 	}
 
-	if wl.dirSyncer != nil {
+	if !wl.readOnly && wl.dirSyncer != nil {
 		if err := wl.dirSyncer.SyncDir(wl.dir); err != nil {
 			cErr = errors.Join(cErr, fmt.Errorf("fsync wal directory: %w", err))
 		}
@@ -489,6 +534,9 @@ func (wl *WALog) Close() error {
 func (wl *WALog) Write(data []byte, logIndex uint64) (RecordPosition, error) {
 	wl.writeMu.Lock()
 	defer wl.writeMu.Unlock()
+	if wl.readOnly {
+		return RecordPosition{}, ErrReadOnlyWAL
+	}
 	if err := wl.RecoveryError(); err != nil {
 		return RecordPosition{}, err
 	}
@@ -553,6 +601,9 @@ func (wl *WALog) WriteBatch(records [][]byte, logIndexes []uint64) ([]RecordPosi
 
 	wl.writeMu.Lock()
 	defer wl.writeMu.Unlock()
+	if wl.readOnly {
+		return nil, ErrReadOnlyWAL
+	}
 	if err := wl.RecoveryError(); err != nil {
 		return nil, err
 	}
@@ -754,6 +805,33 @@ func (wl *WALog) Read(pos RecordPosition) ([]byte, error) {
 	}
 
 	return data, nil
+}
+
+// IsReadOnly reports whether the WAL was opened for cross-process read-only
+// access rather than normal read-write ownership.
+func (wl *WALog) IsReadOnly() bool {
+	return wl.readOnly
+}
+
+// ViewReclaimed reports whether the read-only WAL's point-in-time view has been
+// invalidated by the writer reclaiming a segment the reader still needed. A
+// reader that receives true must stop and reopen from a fresh snapshot; reading
+// on would risk returning a half-record across a deleted segment.
+func (wl *WALog) ViewReclaimed() bool {
+	if !wl.readOnly {
+		return false
+	}
+	// The snapshot this reader was built from lists every segment it expects
+	// to traverse. If the writer has since removed one from disk, the view is
+	// no longer complete.
+	for _, seg := range *wl.segmentSnapshot.Load() {
+		if _, err := os.Stat(seg.path); err != nil {
+			if os.IsNotExist(err) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Segments returns a snapshot (shallow) copy of all active segments managed by the WAL.
@@ -1095,6 +1173,11 @@ func (wl *WALog) MarkSegmentsForDeletion() {
 	if wl.RecoveryError() != nil {
 		return
 	}
+	// Drop pins left by read-only processes that crashed without releasing
+	// them. Live readers keep their flock held, so their pins survive here.
+	if err := wl.pinRegistry.CleanupStale(); err != nil {
+		slog.Error("[walfs]", "message", "failed to clean stale reader pins", "error", err)
+	}
 	currentSegments := len(wl.segments)
 
 	if wl.minSegmentsToRetain > 0 && currentSegments <= wl.minSegmentsToRetain {
@@ -1255,6 +1338,15 @@ func (wl *WALog) unpublishOldestPending(id SegmentID) (*Segment, bool) {
 		seg == wl.currentSegment || !seg.IsSealed() || seg.refCount.Load() != 0 {
 		return nil, false
 	}
+	// A read-only process in another process space has no in-process refcount;
+	// its flock-backed pin is the only signal. Pinned segments stop the prefix
+	// trim, exactly like an in-process reader would.
+	if pinned, err := wl.pinRegistry.IsPinned(seg.ID()); err != nil {
+		slog.Error("[walfs]", "message", "failed to check reader pin", "segment_id", seg.ID(), "error", err)
+		return nil, false
+	} else if pinned {
+		return nil, false
+	}
 	delete(wl.segments, id)
 	delete(wl.pendingDeletion, id)
 	wl.snapshotSegments()
@@ -1316,6 +1408,9 @@ type Reader struct {
 	currentReader *SegmentReader
 	startOffset   int64
 	decoder       RecordDecoder
+	// pin protects the current segment from cross-process retention. It is
+	// only used by read-only WALs opened against a live writer.
+	pin *Pin
 }
 
 // NewReader returns a new Reader that sequentially reads all segments in the WALog,
@@ -1342,7 +1437,35 @@ func (wl *WALog) NewReader(opts ...ReaderOption) *Reader {
 func (r *Reader) Close() {
 	if r.currentReader != nil {
 		r.currentReader.Close()
+		r.currentReader = nil
 	}
+	if r.pin != nil {
+		_ = r.pin.Release()
+		r.pin = nil
+	}
+}
+
+// enterSegment pins and opens the next segment for a read-only WAL. It returns
+// ErrReaderPinLost when the writer has already reclaimed the segment, which is
+// the reader's signal that its point-in-time view is gone.
+func (r *Reader) enterSegment(seg *Segment) (*SegmentReader, error) {
+	if r.wal != nil && r.wal.readOnly {
+		pin, err := r.wal.pinRegistry.Acquire(seg.ID(), seg.path)
+		if err != nil {
+			return nil, err
+		}
+		// Pin first, then create the in-process reader. If the segment was
+		// unpublished concurrently the reader creation fails and the pin is
+		// released immediately.
+		reader := seg.NewReader()
+		if reader == nil {
+			_ = pin.Release()
+			return nil, fmt.Errorf("%w: segment %d", ErrReaderPinLost, seg.ID())
+		}
+		r.pin = pin
+		return reader, nil
+	}
+	return seg.NewReader(), nil
 }
 
 // Next returns the next available WAL record data and its current position.
@@ -1363,8 +1486,11 @@ func (r *Reader) Next() ([]byte, RecordPosition, error) {
 				return nil, NilRecordPosition, io.EOF
 			}
 			seg := r.segments[r.segmentIndex]
-			reader := seg.NewReader()
+			reader, err := r.enterSegment(seg)
 			if reader == nil {
+				if err != nil {
+					return nil, NilRecordPosition, err
+				}
 				// Skipping would silently drop every record in this segment.
 				return nil, NilRecordPosition, fmt.Errorf("%w: segment %d", ErrSegmentUnavailable, seg.ID())
 			}
@@ -1398,6 +1524,10 @@ func (r *Reader) Next() ([]byte, RecordPosition, error) {
 		if errors.Is(err, io.EOF) {
 			reader.Close()
 			r.currentReader = nil
+			if r.pin != nil {
+				_ = r.pin.Release()
+				r.pin = nil
+			}
 			continue
 		}
 		return nil, NilRecordPosition, err

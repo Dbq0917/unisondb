@@ -52,6 +52,10 @@ type Config struct {
 	Namespace string
 	NoSync    bool
 	MmapSize  int64
+	// ReadOnly opens the store for cross-process reads against a directory a
+	// writer process owns. The file is opened without write permission, so any
+	// number of read-only processes can attach alongside the single writer.
+	ReadOnly bool
 }
 
 // ColumnPredicate defines a function used to filter column keys.

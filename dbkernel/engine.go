@@ -128,6 +128,7 @@ type Engine struct {
 	config            *EngineConfig
 
 	fileLock            *flock.Flock
+	readerLock          *flock.Flock
 	wg                  *sync.WaitGroup
 	activeMemTable      *memtable.MemTable
 	sealedMemTables     []*memtable.MemTable
@@ -135,6 +136,7 @@ type Engine struct {
 	pendingMetadata     *pendingMetadata
 	fsyncReqSignal      chan struct{}
 	readOnly            bool
+	sharedReadOnly      bool
 	dataDir             string
 	backupRoot          string
 	backupNamespaceRoot string
@@ -171,6 +173,11 @@ func NewStorageEngine(dataDir, namespace string, conf *EngineConfig) (result *En
 	if err := conf.validate(); err != nil {
 		return nil, err
 	}
+	// A shared read-only replica is, by definition, not allowed to write. Fold
+	// it into readOnly so every existing write-rejection path covers it.
+	if conf.SharedReadOnly {
+		conf.ReadOnly = true
+	}
 
 	signal := make(chan struct{}, 2)
 	btreeFlushInterval, btreeFlushIntervalEnabled := conf.effectiveBTreeFlushInterval()
@@ -198,6 +205,7 @@ func NewStorageEngine(dataDir, namespace string, conf *EngineConfig) (result *En
 		btreeFlushInterval:        btreeFlushInterval,
 		btreeFlushIntervalEnabled: btreeFlushIntervalEnabled,
 		readOnly:                  conf.ReadOnly,
+		sharedReadOnly:            conf.SharedReadOnly,
 		taggedScope:               taggedScope,
 		changeNotifier:            chNotifier,
 		coalesceDuration:          conf.WriteNotifyCoalescing.Duration,
@@ -211,8 +219,10 @@ func NewStorageEngine(dataDir, namespace string, conf *EngineConfig) (result *En
 	}()
 	engine.backupRoot = filepath.Join(dataDir, BackupRootDirName)
 	engine.backupNamespaceRoot = filepath.Join(engine.backupRoot, namespace)
-	if err := os.MkdirAll(engine.backupNamespaceRoot, 0o755); err != nil {
-		return nil, fmt.Errorf("create backup root: %w", err)
+	if !engine.sharedReadOnly {
+		if err := os.MkdirAll(engine.backupNamespaceRoot, 0o755); err != nil {
+			return nil, fmt.Errorf("create backup root: %w", err)
+		}
 	}
 
 	if err := engine.initStorage(dataDir, namespace, conf); err != nil {
@@ -222,18 +232,28 @@ func NewStorageEngine(dataDir, namespace string, conf *EngineConfig) (result *En
 		return nil, err
 	}
 
-	if err := engine.recoverWAL(); err != nil {
-		return nil, err
-	}
-
 	engine.appendNotify = make(chan struct{})
-	// Start workers only after initialization succeeds. Recovery can queue a
-	// metadata sync request in fsyncReqSignal before the workers start.
-	engine.asyncMemTableFlusher(ctx)
-	engine.syncWalAtInterval(ctx)
-	engine.fsyncBtreeAtInterval(ctx)
-	if conf.WalConfig.AutoCleanup {
-		engine.walIO.RunWalCleanup(ctx, conf.WalConfig.CleanupInterval, newWalCleanupPredicate(engine.GetWalCheckPoint))
+
+	if !engine.sharedReadOnly {
+		if err := engine.recoverWAL(); err != nil {
+			return nil, err
+		}
+		// Start workers only after initialization succeeds. Recovery can queue a
+		// metadata sync request in fsyncReqSignal before the workers start.
+		engine.asyncMemTableFlusher(ctx)
+		engine.syncWalAtInterval(ctx)
+		engine.fsyncBtreeAtInterval(ctx)
+		if conf.WalConfig.AutoCleanup {
+			engine.walIO.RunWalCleanup(ctx, conf.WalConfig.CleanupInterval, newWalCleanupPredicate(engine.GetWalCheckPoint))
+		}
+	} else {
+		// A shared read-only replica never writes the B-tree. It opens the durable
+		// snapshot read-only and replays every WAL record after the checkpoint
+		// into an in-memory memtable overlay, so point reads observe one
+		// consistent point in time without mutating any data file.
+		if err := engine.replayWALIntoMemTable(); err != nil {
+			return nil, err
+		}
 	}
 
 	return engine, nil
@@ -259,6 +279,11 @@ func (e *Engine) cleanupInitialization() error {
 			errs = append(errs, fmt.Errorf("unlock namespace after failed initialization: %w", err))
 		}
 	}
+	if e.readerLock != nil {
+		if err := e.readerLock.Unlock(); err != nil {
+			errs = append(errs, fmt.Errorf("unlock reader lock after failed initialization: %w", err))
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -280,38 +305,66 @@ func (e *Engine) initStorage(dataDir, namespace string, conf *EngineConfig) erro
 	walDir := filepath.Join(nsDir, walDirName)
 	dbFile := filepath.Join(nsDir, dbFileName)
 
-	if _, err := os.Stat(nsDir); err != nil {
-		if err := os.MkdirAll(nsDir, os.ModePerm); err != nil {
+	if e.sharedReadOnly {
+		// A shared read-only replica must not create the namespace or WAL
+		// directory; it attaches to a store the writer already owns.
+		if _, err := os.Stat(nsDir); err != nil {
+			return fmt.Errorf("read-only namespace directory unavailable: %w", err)
+		}
+		// Shared reader lock: never conflicts with the writer's separate
+		// writer.lock, so any number of read-only processes attach while the
+		// writer keeps running. The writer takes this lock exclusively on
+		// shutdown to wait for every reader to leave first.
+		readerLock := flock.New(filepath.Join(nsDir, readerLockName))
+		if err := tryReadFileLock(readerLock); err != nil {
+			return err
+		}
+		e.readerLock = readerLock
+
+		walIO, err := wal.NewReadOnlyWalIO(walDir, namespace, &conf.WalConfig)
+		if err != nil {
+			return err
+		}
+		e.walIO = walIO
+
+		if err := e.initKVDriverReadOnly(dbFile, conf); err != nil {
+			return err
+		}
+	} else {
+		if _, err := os.Stat(nsDir); err != nil {
+			if err := os.MkdirAll(nsDir, os.ModePerm); err != nil {
+				return err
+			}
+		}
+
+		if _, err := os.Stat(walDir); err != nil {
+			if err := os.MkdirAll(walDir, os.ModePerm); err != nil {
+				return err
+			}
+		}
+
+		// Exclusive writer lock guarantees a single writer. It is independent
+		// of the reader lock, so taking it does not reject read-only processes.
+		fileLock := flock.New(filepath.Join(nsDir, writerLockName))
+		if err := tryFileLock(fileLock); err != nil {
+			return err
+		}
+		e.fileLock = fileLock
+
+		walIO, err := wal.NewWalIO(walDir, namespace, &conf.WalConfig)
+		if err != nil {
+			return err
+		}
+		e.walIO = walIO
+
+		if err := e.initKVDriver(dbFile, conf); err != nil {
 			return err
 		}
 	}
 
-	if _, err := os.Stat(walDir); err != nil {
-		if err := os.MkdirAll(walDir, os.ModePerm); err != nil {
-			return err
-		}
-	}
-
-	fileLock := flock.New(filepath.Join(nsDir, pidLockName))
-	if err := tryFileLock(fileLock); err != nil {
-		return err
-	}
-	e.fileLock = fileLock
-
-	walIO, err := wal.NewWalIO(walDir, namespace, &conf.WalConfig)
-	if err != nil {
-		return err
-	}
-	e.walIO = walIO
-
-	err = e.initKVDriver(dbFile, conf)
-	if err != nil {
-		return err
-	}
-
-	mTable := memtable.NewMemTable(conf.ArenaSize, walIO, namespace, e.newTxnBatcher)
+	mTable := memtable.NewMemTable(conf.ArenaSize, e.walIO, namespace, e.newTxnBatcher)
 	e.activeMemTable = mTable
-	e.walSyncer = walIO
+	e.walSyncer = e.walIO
 	return nil
 }
 
@@ -345,6 +398,40 @@ func (e *Engine) initKVDriver(dbFile string, conf *EngineConfig) error {
 	return nil
 }
 
+// initKVDriverReadOnly opens the B-tree store in cross-process read-only mode.
+// It never creates the data file or its buckets; a writer must already have
+// initialized them.
+func (e *Engine) initKVDriverReadOnly(dbFile string, conf *EngineConfig) error {
+	conf.BtreeConfig.Namespace = e.namespace
+	conf.BtreeConfig.ReadOnly = true
+
+	var bTreeStore internal.BTreeStore
+	switch conf.DBEngine {
+	case BoltDBEngine:
+		db, err := kvdrivers2.NewBoltdbReadOnly(dbFile, conf.BtreeConfig)
+		if err != nil {
+			return err
+		}
+		bTreeStore = db
+		e.newTxnBatcher = func(maxBatchSize int) internal.TxnBatcher {
+			return db.NewTxnQueue(maxBatchSize)
+		}
+	case LMDBEngine:
+		db, err := kvdrivers2.NewLmdbReadOnly(dbFile, conf.BtreeConfig)
+		if err != nil {
+			return err
+		}
+		bTreeStore = db
+		e.newTxnBatcher = func(maxBatchSize int) internal.TxnBatcher {
+			return db.NewTxnQueue(maxBatchSize)
+		}
+	default:
+		return fmt.Errorf("unsupported database engine %s", conf.DBEngine)
+	}
+	e.dataStore = bTreeStore
+	return nil
+}
+
 func tryFileLock(fileLock *flock.Flock) error {
 	locked, err := fileLock.TryLock()
 	if err != nil {
@@ -353,6 +440,54 @@ func tryFileLock(fileLock *flock.Flock) error {
 	// unable to get the exclusive lock4
 	if !locked {
 		return ErrDatabaseDirInUse
+	}
+	return nil
+}
+
+// tryReadFileLock takes a shared lock on reader.lock. Many read-only processes
+// can hold it at once without conflicting with the writer's separate exclusive
+// writer.lock. The writer only contends for this file (exclusively) during
+// shutdown to wait for every reader to leave.
+func tryReadFileLock(fileLock *flock.Flock) error {
+	locked, err := fileLock.TryRLock()
+	if err != nil {
+		return err
+	}
+	if !locked {
+		// The shared reader lock only has an exclusive holder while a writer is
+		// draining readers during its shutdown.
+		return ErrReaderBusyShutdown
+	}
+	return nil
+}
+
+// readerDrainTimeout bounds how long a writer shutdown waits for read-only
+// processes to release their shared reader lock. A crashed reader's flock is
+// released by the kernel immediately, so this only covers readers that are
+// genuinely still working.
+const readerDrainTimeout = 30 * time.Second
+
+// drainReaders takes an exclusive lock on reader.lock to ensure no read-only
+// process still has the directory open before the writer finishes shutting
+// down. It blocks until every reader leaves or the timeout elapses.
+func (e *Engine) drainReaders() error {
+	readerLock := flock.New(filepath.Join(filepath.Dir(e.fileLock.Path()), readerLockName))
+	ctx, cancel := context.WithTimeout(context.Background(), readerDrainTimeout)
+	defer cancel()
+	locked, err := readerLock.TryLockContext(ctx, 100*time.Millisecond)
+	if err != nil {
+		return fmt.Errorf("wait for read-only processes to leave: %w", err)
+	}
+	if !locked {
+		return errors.New("timed out waiting for read-only processes to release the directory")
+	}
+	// The exclusive acquisition only proves every reader has released by this
+	// point. Unlock immediately: holding it would reject the next read-only
+	// open (shared lock) once this writer is gone. The writer.lock stays held
+	// until this method's caller finishes tearing the engine down, which still
+	// prevents a concurrent second writer during shutdown.
+	if err := readerLock.Unlock(); err != nil {
+		return fmt.Errorf("release reader drain lock: %w", err)
 	}
 	return nil
 }
@@ -897,6 +1032,11 @@ func (e *Engine) asyncFSync() {
 }
 
 func (e *Engine) fSyncStore() {
+	if e.readOnly {
+		// A read-only replica never produces checkpoints and must not write
+		// metadata to a store it opened O_RDONLY.
+		return
+	}
 	if e.flushPaused.Load() {
 		slog.Warn("[dbkernel]",
 			slog.String("message", "Paused FSync flush"),
@@ -1008,10 +1148,28 @@ func (e *Engine) close(ctx context.Context) error {
 		slog.Error("[dbkernel]: Btree close error", "error", err)
 	}
 
-	// release the lock file.
-	if err := e.fileLock.Unlock(); err != nil {
-		errs.WriteString(err.Error())
-		errs.WriteString("|")
+	if e.sharedReadOnly {
+		// Shared read-only processes only ever hold the shared reader lock.
+		if e.readerLock != nil {
+			if err := e.readerLock.Unlock(); err != nil {
+				errs.WriteString(err.Error())
+				errs.WriteString("|")
+			}
+		}
+	} else if e.fileLock != nil {
+		// Before dropping the writer lock, wait for every read-only process to
+		// release its shared reader lock. Taking the exclusive lock blocks until
+		// they are all gone, so the directory's data cannot be cleaned out while
+		// a reader still needs it.
+		if err := e.drainReaders(); err != nil {
+			errs.WriteString(err.Error())
+			errs.WriteString("|")
+		}
+		// release the writer lock file.
+		if err := e.fileLock.Unlock(); err != nil {
+			errs.WriteString(err.Error())
+			errs.WriteString("|")
+		}
 	}
 
 	if errs.Len() > 0 {

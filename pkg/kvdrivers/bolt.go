@@ -22,6 +22,7 @@ type BoltDBEmbed struct {
 	conf      Config
 	path      string
 	mt        *MetricsTracker
+	readOnly  bool
 }
 
 // NewBoltdb opens (or creates) a BoltDB database at the given file path,
@@ -48,8 +49,43 @@ func NewBoltdb(path string, conf Config) (*BoltDBEmbed, error) {
 	}, err
 }
 
+// NewBoltdbReadOnly opens an existing bbolt database in read-only mode. bbolt
+// takes its file lock in shared mode when read-only, so any number of read-only
+// processes can attach while one read-write process owns the data file. No
+// bucket is created; both required buckets must already exist.
+func NewBoltdbReadOnly(path string, conf Config) (*BoltDBEmbed, error) {
+	db, err := bbolt.Open(path, 0600, &bbolt.Options{ReadOnly: true, NoSync: true})
+	if err != nil {
+		return nil, err
+	}
+	err = db.View(func(tx *bbolt.Tx) error {
+		if tx.Bucket([]byte(conf.Namespace)) == nil {
+			return ErrBucketNotFound
+		}
+		if tx.Bucket([]byte(sysBucketMetaData)) == nil {
+			return ErrBucketNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &BoltDBEmbed{
+		db:        db,
+		namespace: []byte(conf.Namespace),
+		conf:      conf,
+		path:      path,
+		mt:        NewMetricsTracker("bolt", conf.Namespace),
+		readOnly:  true,
+	}, nil
+}
+
 // FSync ensures all database pages are flushed to disk.
 func (b *BoltDBEmbed) FSync() error {
+	if b.readOnly {
+		return nil
+	}
 	return b.db.Sync()
 }
 

@@ -118,6 +118,44 @@ func NewWalIO(dirname, namespace string, config *Config) (*WalIO, error) {
 	return w, err
 }
 
+// NewReadOnlyWalIO opens a WAL directory for cross-process read-only access.
+// It shares the directory with a running writer without taking the write lock
+// or mutating any segment: every read is pinned so retention cannot reclaim
+// bytes that are still being read, and a reclaimed view is surfaced as
+// walfs.ErrReaderPinLost. Use it for backups, offline verification and exports.
+func NewReadOnlyWalIO(dirname, namespace string, config *Config) (*WalIO, error) {
+	config.applyDefaults()
+	taggedScope := umetrics.AutoScope().Tagged(map[string]string{
+		"namespace": namespace,
+	})
+
+	modeMarker := segmentModeStandalone
+	validator := func(storedMode uint32) error {
+		if storedMode != 0 && storedMode != modeMarker {
+			return fmt.Errorf("%w: segment=%d, expected=%d", ErrSegmentModeMismatch, storedMode, modeMarker)
+		}
+		return nil
+	}
+
+	walOpts := []walfs.WALogOptions{
+		walfs.WithMaxSegmentSize(config.SegmentSize),
+		walfs.WithCustomMarker(modeMarker),
+		walfs.WithCustomMarkerValidator(validator),
+		walfs.WithReadOnly(),
+	}
+
+	wLog, err := walfs.NewWALog(dirname, ".seg", walOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	return &WalIO{
+		namespace:   namespace,
+		taggedScope: taggedScope,
+		appendLog:   wLog,
+	}, nil
+}
+
 // WAL returns the underlying walfs.WALog.
 func (w *WalIO) WAL() *walfs.WALog {
 	return w.appendLog
@@ -144,6 +182,9 @@ func (w *WalIO) RunWalCleanup(ctx context.Context, interval time.Duration, predi
 
 // Sync Flushes the wal using fsync.
 func (w *WalIO) Sync() error {
+	if w.appendLog.IsReadOnly() {
+		return nil
+	}
 	w.taggedScope.Counter(metricsFSyncTotal).Inc(1)
 	startTime := time.Now()
 	defer func() {
@@ -182,6 +223,9 @@ func (w *WalIO) Read(pos *Offset) ([]byte, error) {
 
 // Append writes the provided data as a new record to the active WAL segment.
 func (w *WalIO) Append(data []byte, logIndex uint64) (*Offset, error) {
+	if w.appendLog.IsReadOnly() {
+		return nil, walfs.ErrReadOnlyWAL
+	}
 	w.taggedScope.Counter(metricWalWriteTotal).Inc(1)
 	startTime := time.Now()
 	defer func() {
@@ -208,6 +252,9 @@ func (w *WalIO) Append(data []byte, logIndex uint64) (*Offset, error) {
 func (w *WalIO) BatchAppend(records [][]byte, logIndexes []uint64) ([]*Offset, error) {
 	if len(records) == 0 {
 		return nil, nil
+	}
+	if w.appendLog.IsReadOnly() {
+		return nil, walfs.ErrReadOnlyWAL
 	}
 
 	w.taggedScope.Counter(metricWalWriteTotal).Inc(int64(len(records)))

@@ -31,6 +31,7 @@ type LmdbEmbed struct {
 	path      string
 	noSync    bool
 	mt        *MetricsTracker
+	readOnly  bool
 }
 
 // NewLmdb returns an initialized Lmdb Env with the provided configuration Parameter.
@@ -108,6 +109,65 @@ func NewLmdb(path string, conf Config) (*LmdbEmbed, error) {
 		namespace: []byte(conf.Namespace), mt: mt}, nil
 }
 
+// NewLmdbReadOnly opens an existing LMDB environment in read-only mode. It can
+// attach to the same data directory that a writer process has open because
+// LMDB's MVCC map supports one writer plus many read-only processes. The
+// environment is opened with MDB_RDONLY and the named DBIs without creating
+// them, so the call never writes to the directory.
+func NewLmdbReadOnly(path string, conf Config) (*LmdbEmbed, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("read-only lmdb directory unavailable: %w", err)
+	}
+
+	env, err := lmdb.NewEnv()
+	if err != nil {
+		return nil, err
+	}
+
+	if err := env.SetMaxDBs(2); err != nil {
+		return nil, fmt.Errorf("failed to set max DBs: %w", err)
+	}
+	if err := env.SetMapSize(conf.MmapSize); err != nil {
+		return nil, fmt.Errorf("failed to set map size: %w", err)
+	}
+
+	if err := env.Open(path, lmdb.Readonly|lmdb.NoReadahead, 0644); err != nil {
+		return nil, fmt.Errorf("failed to open read-only environment: %w", err)
+	}
+
+	var dataDB, metaDB lmdb.DBI
+	err = env.View(func(txn *lmdb.Txn) error {
+		var openErr error
+		dataDB, openErr = txn.OpenDBI(conf.Namespace, 0)
+		return openErr
+	})
+	if err != nil {
+		_ = env.Close()
+		return nil, err
+	}
+	err = env.View(func(txn *lmdb.Txn) error {
+		var openErr error
+		metaDB, openErr = txn.OpenDBI(sysBucketMetaData, 0)
+		return openErr
+	})
+	if err != nil {
+		_ = env.Close()
+		return nil, err
+	}
+
+	mt := NewMetricsTracker("lmdb", conf.Namespace)
+	return &LmdbEmbed{
+		env:       env,
+		path:      path,
+		dataDB:    dataDB,
+		metaDB:    metaDB,
+		mmapSize:  conf.MmapSize,
+		namespace: []byte(conf.Namespace),
+		mt:        mt,
+		readOnly:  true,
+	}, nil
+}
+
 func (l *LmdbEmbed) withEnv(fn func(*lmdb.Env) error) error {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -127,6 +187,9 @@ func (l *LmdbEmbed) view(fn lmdb.TxnOp) error {
 
 // FSync Call the underlying Fsync.
 func (l *LmdbEmbed) FSync() error {
+	if l.readOnly {
+		return nil
+	}
 	return l.withEnv(func(env *lmdb.Env) error { return env.Sync(true) })
 }
 

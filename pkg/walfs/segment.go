@@ -231,6 +231,9 @@ type Segment struct {
 	writeOffset atomic.Int64
 	closed      atomic.Bool
 	header      []byte
+	// readOnly segments memory-map the file O_RDONLY and never Sync, Seal,
+	// Truncate or Remove. They are opened by a separate read-only process.
+	readOnly bool
 
 	refCount          atomic.Int64
 	state             atomic.Int64
@@ -278,6 +281,16 @@ func WithSegmentSize(size int64) func(*Segment) {
 	}
 }
 
+// WithSegmentReadOnly opens an existing segment for read-only access from a
+// process that shares the WAL directory with an active writer. The file is
+// opened and mapped O_RDONLY, so no open recovery mutates the writer's bytes
+// and the read-only process never needs write permission on the directory.
+func WithSegmentReadOnly() func(*Segment) {
+	return func(s *Segment) {
+		s.readOnly = true
+	}
+}
+
 // WithSegmentCustomMarker sets the 4-byte marker written for new segments.
 // Use WithSegmentCustomMarkerValidator to validate stored markers on open.
 func WithSegmentCustomMarker(marker uint32) func(*Segment) {
@@ -316,6 +329,10 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 
 	for _, opt := range opts {
 		opt(s)
+	}
+
+	if s.readOnly && isNew {
+		return nil, fmt.Errorf("cannot open missing segment %d read-only: %w", id, ErrSegmentNotFound)
 	}
 
 	if err := validateSegmentSize(s.mmapSize); err != nil {
@@ -385,7 +402,7 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 		return nil, err
 	}
 
-	if !isNew && !s.isSealed.Load() {
+	if !isNew && !s.isSealed.Load() && !s.readOnly {
 		// Record the recovered end and count, and clear everything after the
 		// valid prefix. A crash can leave a later record intact behind a torn
 		// one; without clearing, a same-size append would reconnect it. Make
@@ -555,6 +572,32 @@ func isNewSegment(path string) (bool, error) {
 }
 
 func (seg *Segment) prepareSegmentFile(path string, isNew bool) (*os.File, mmap.MMap, error) {
+	if seg.readOnly {
+		// A read-only replica maps existing writer files without ever taking
+		// a writable descriptor, so it works on read-only mounts and cannot
+		// race the writer's page cache.
+		fd, err := os.OpenFile(path, os.O_RDONLY, fileModePerm)
+		if err != nil {
+			return nil, nil, err
+		}
+		info, err := fd.Stat()
+		if err != nil {
+			_ = fd.Close()
+			return nil, nil, err
+		}
+		if err := validateSegmentSize(info.Size()); err != nil {
+			_ = fd.Close()
+			return nil, nil, fmt.Errorf("invalid existing segment: %w", err)
+		}
+		seg.mmapSize = info.Size()
+		mmapData, err := mmap.Map(fd, mmap.RDONLY, 0)
+		if err != nil {
+			_ = fd.Close()
+			return nil, nil, fmt.Errorf("mmap error: %w", err)
+		}
+		return fd, mmapData, nil
+	}
+
 	flags := os.O_RDWR
 	if isNew {
 		flags |= os.O_CREATE | os.O_EXCL
@@ -947,6 +990,9 @@ func (seg *Segment) Sync() error {
 	if seg.closed.Load() {
 		return ErrClosed
 	}
+	if seg.readOnly {
+		return nil
+	}
 
 	if err := seg.mmapData.Flush(); err != nil {
 		return fmt.Errorf("mmap flush error: %w", err)
@@ -969,6 +1015,9 @@ var newReaderPinnedHook func(*Segment)
 func (seg *Segment) MSync() error {
 	if seg.closed.Load() {
 		return ErrClosed
+	}
+	if seg.readOnly {
+		return nil
 	}
 
 	if err := seg.mmapData.Flush(); err != nil {
@@ -1001,7 +1050,10 @@ func (seg *Segment) Close() error {
 	}
 	seg.closeCond.L.Unlock()
 
-	syncErr := seg.Sync()
+	var syncErr error
+	if !seg.readOnly {
+		syncErr = seg.Sync()
+	}
 
 	// Lookups and IndexEntries check closed and read the mapping under
 	// writeMu's read lock and hold no reference; take the write lock so none

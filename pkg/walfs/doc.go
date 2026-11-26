@@ -7,8 +7,13 @@
 //     one, and a record is located from its segment's first index and its
 //     position in the segment. Writes that break the sequence fail with
 //     ErrInvalidLogIndex.
-//   - One writer, one process. A single WALog owns a directory; dbkernel's
-//     pid.lock keeps other processes out.
+//   - One writer, many readers. A single WALog owns a directory for writing and
+//     dbkernel's writer.lock keeps a second writer out. Read-only processes
+//     open the same directory with WithReadOnly, map every segment O_RDONLY,
+//     and hold flock-backed reader pins (the reader-pins directory) so the
+//     writer cannot delete a segment that is still being read. A reader whose
+//     segment is reclaimed gets ErrReaderPinLost / ViewReclaimed and reopens
+//     from a fresh snapshot rather than reading a half-record.
 //   - Reads are zero-copy. Returned slices point into the mapped file and stay
 //     valid only while the reader still holds that segment; copy anything kept
 //     longer.
