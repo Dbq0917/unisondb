@@ -88,8 +88,22 @@ func TestTxn_Chunked_Commit(t *testing.T) {
 	err = txn.AppendKVTxn(batchKey, []byte(batchValues[0]))
 	assert.NoError(t, err, "Append operation should succeed")
 	err = txn.AppendKVTxn(key, []byte(batchValues[0]))
-	// changing key from the chunked value type should error out,
-	assert.ErrorIs(t, err, dbkernel.ErrKeyChangedForChunkedType, "Append operation should fail")
+	assert.NoError(t, err, "first chunked key change should succeed")
+
+	err = txn.Commit()
+	require.NoError(t, err, "Commit after changing chunked key should succeed")
+
+	_, err = engine.GetLOB(batchKey)
+	assert.ErrorIs(t, err, dbkernel.ErrKeyNotFound, "old chunked key should have no LOB")
+
+	rekeyedValue := []byte(batchValues[0] + batchValues[0])
+	gotRekeyed, err := engine.GetLOB(key)
+	assert.NoError(t, err, "new chunked key should be readable")
+	assert.Equal(t, rekeyedValue, gotRekeyed, "all chunks should be moved to the new key")
+
+	retrievedValue, err = engine.GetKV(key)
+	assert.NoError(t, err)
+	assert.Equal(t, value, retrievedValue, "typed KV data should remain independent of the LOB key")
 
 	txn, err = engine.NewTxn(logrecord.LogOperationTypeInsert, logrecord.LogEntryTypeChunked)
 	assert.NoError(t, err, "NewBatch operation should succeed")

@@ -44,6 +44,7 @@ type Txn struct {
 	// dataStore all the memTableEntries that can be stored on memTable after the commit has been called.
 	memTableEntries      []txMemTableEntry
 	rowKey               []byte
+	chunkKeyChanged      bool
 	txnID                []byte
 	startTime            time.Time
 	valuesCount          int
@@ -139,19 +140,20 @@ func (t *Txn) AppendKVTxn(key []byte, value []byte) error {
 		return ErrUnsupportedTxnType
 	}
 
-	if t.txnOperation == logrecord.LogOperationTypeInsert && t.txnEntryType != logrecord.LogEntryTypeKV && t.rowKey == nil {
-		t.rowKey = keycodec.KeyBlobChunk(key, 0)
-	}
-
 	if t.txnEntryType == logrecord.LogEntryTypeChunked {
 		key = keycodec.KeyBlobChunk(key, 0)
+		if t.rowKey == nil {
+			t.rowKey = key
+		} else if !bytes.Equal(t.rowKey, key) {
+			if t.chunkKeyChanged {
+				t.err = ErrKeyChangedForChunkedType
+				return t.err
+			}
+			t.chunkKeyChanged = true
+			t.rowKey = key
+		}
 	} else {
 		key = keycodec.KeyKV(key)
-	}
-
-	if t.txnOperation == logrecord.LogOperationTypeInsert && t.txnEntryType != logrecord.LogEntryTypeKV && !bytes.Equal(t.rowKey, key) {
-		t.err = ErrKeyChangedForChunkedType
-		return t.err
 	}
 
 	kvEncoded := logcodec.SerializeKVEntry(key, value)
